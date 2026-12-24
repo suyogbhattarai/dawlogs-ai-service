@@ -1,31 +1,65 @@
-import logging  # Records provider failures in the Docker service logs.
-from collections.abc import AsyncIterator  # Types the asynchronous stream of events.
+from collections.abc import AsyncIterator  # Types the asynchronous sequence of events sent to the route.
 from typing import Any  # Allows event dictionaries to contain different value types.
-from dawlogs_ai_service.api.schemas.chat import ChatRequest  # Imports the validated chat request model.
-from dawlogs_ai_service.providers.gemini import stream_text  # Imports the Gemini text stream.
-from google.genai.errors import APIError  # Identifies errors returned by Gemini's API.
-from dawlogs_ai_service.prompts.chat import build_chat_system_instructions  # Imports the function that builds model instructions from DAW context.
-logger = logging.getLogger(__name__)  # Creates a logger for this module.
 
-async def stream_chat_events(  # Defines the service function that emits chat events.
-    request: ChatRequest,  # Receives the prompt and the request's thread data.
-) -> AsyncIterator[dict[str, Any]]:  # Declares that it asynchronously yields event dictionaries.
-    # Tells the client the model-generation stage has started.
-    yield {"telemetry": "Generating a response with Gemini.", "stage": "model"}
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # Creates conversation messages and identifies tool results.
 
-    try:  # Handles expected API and configuration errors during generation.
-        history = [  # Prepares prior messages in the role format Gemini expects.
-            ("user" if message.role == "user" else "model", message.content)  # Maps the DAW's "ai" role to Gemini's "model".
-            for message in request.history  # Converts each earlier message in order.
-        ]  # Finishes preparing the prior conversation.
-        system_instruction = build_chat_system_instructions(request.project_context)
+from dawlogs_ai_service.agents.graph import graph  # Imports the compiled LangGraph agent.
+from dawlogs_ai_service.api.schemas.chat import ChatRequest  # Imports the validated HTTP request model.
 
-        async for text_chunk in stream_text(request.prompt, history, system_instruction):  # Streams a response using history plus the new prompt.
-            yield {"chunk": text_chunk}  # Forwards each chunk to the SSE route immediately.
-    except (APIError, RuntimeError):  # Handles Gemini API failures and missing-key configuration.
-        logger.exception("Gemini text generation failed")  # Logs diagnostic details without sending them to the client.
-        yield {"error": "Gemini generation failed. Check the service logs for details."}  # Reports a safe, visible error.
-        yield {"done": True, "thread_id": request.thread_id}  # Closes the client-side stream and returns its thread ID.
-        return  # Stops the generator after reporting the failure.
 
-    yield {"done": True, "thread_id": request.thread_id}  # Marks successful generation as complete.
+async def stream_chat_events(  # Defines the service function that runs the graph and yields client events.
+    request: ChatRequest,  # Receives the prompt, prior history, thread ID, and project context.
+) -> AsyncIterator[dict[str, Any]]:  # Declares that this function asynchronously yields event dictionaries.
+    yield {"telemetry": "Starting DawLogs agent graph.", "stage": "agent"}  # Tells the client the graph workflow has started.
+
+    messages = []  # Creates the LangChain message list for this graph run.
+    for history_message in request.history:  # Converts each prior message from the selected conversation.
+        if history_message.role == "user":  # Checks whether this prior message came from the user.
+            messages.append(HumanMessage(content=history_message.content))  # Adds it with the LangChain user role.
+        else:  # Handles the DAW's "ai" role.
+            messages.append(AIMessage(content=history_message.content))  # Adds it with the LangChain assistant role.
+
+    messages.append(HumanMessage(content=request.prompt))  # Adds the newly submitted prompt after the prior history.
+
+    initial_state = {  # Prepares the starting data passed into LangGraph.
+        "messages": messages,  # Gives the graph this conversation and current prompt.
+        "project_context": request.project_context,  # Gives the graph the current DAW snapshot, if supplied.
+        "action_proposal": None,  # Starts with no action proposal; the graph may request one through its tool.
+    }  # Finishes preparing the graph input.
+
+    async for part in graph.astream(  # Runs the graph and receives its stream of model and node events.
+        initial_state,  # Supplies the conversation and DAW context to the graph.
+        stream_mode=["messages", "updates"],  # Requests model text chunks and completed node updates.
+        version="v2",  # Uses LangGraph's unified stream-event format.
+        config={"recursion_limit": 8},  # Limits graph cycles so repeated tool requests cannot run indefinitely.
+    ):  # Finishes the graph streaming call.
+        if part["type"] == "messages":
+            message_chunk, metadata = part["data"]
+
+            if metadata.get("langgraph_node") == "model":
+                content = message_chunk.content
+                text_parts = []
+
+                if isinstance(content, str):
+                    text_parts.append(content)
+                elif isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, str):
+                            text_parts.append(block)
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            block_text = block.get("text")
+                            if isinstance(block_text, str):
+                                text_parts.append(block_text)
+
+                text = "".join(text_parts)
+                if text:
+                    yield {"chunk": text}
+
+        if part["type"] == "updates":  # Handles completed graph-node results.
+            tool_update = part["data"].get("tools", {})  # Gets results from the graph's tool node, if it ran.
+            for tool_message in tool_update.get("messages", []):  # Examines each result returned by a tool.
+                if isinstance(tool_message, ToolMessage) and isinstance(tool_message.content, str):  # Checks for a text tool result.
+                    if tool_message.content.startswith("@@ACTION:"):  # Detects the frontend-compatible action proposal tag.
+                        yield {"action": tool_message.content}  # Sends the proposal for the frontend to handle after approval.
+
+    yield {"done": True, "thread_id": request.thread_id}  # Tells the client the graph run is complete and echoes the supplied thread ID.
