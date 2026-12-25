@@ -1,3 +1,12 @@
+
+# The graph knows:
+
+# Which nodes exist.
+# What order they run in.
+# When to use a tool.
+# How to return to Gemini.
+
+
 from langgraph.graph import END, START, StateGraph  # Provides graph construction and the start/end markers.
 from langgraph.prebuilt import ToolNode, tools_condition  # Routes tool calls and executes the registered tool.
 
@@ -13,6 +22,7 @@ builder.add_node("tools", ToolNode([propose_add_fx]))  # Adds a node that can ru
 builder.add_edge(START, "model")  # Sends each new graph run to Gemini first.
 builder.add_conditional_edges("model", tools_condition)  # Routes tool-call responses to tools, and ordinary answers to END.
 builder.add_edge("tools", "model")  # Returns the proposal result to Gemini so it can finish its response.
+
 
 
 graph = builder.compile()  # Compiles the connected nodes and routes into an executable LangGraph.

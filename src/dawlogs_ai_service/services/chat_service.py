@@ -63,3 +63,26 @@ async def stream_chat_events(  # Defines the service function that runs the grap
                         yield {"action": tool_message.content}  # Sends the proposal for the frontend to handle after approval.
 
     yield {"done": True, "thread_id": request.thread_id}  # Tells the client the graph run is complete and echoes the supplied thread ID.
+
+#     React / curl
+#     |
+#     | POST /api/mix/chat/
+#     v
+# FastAPI chat route
+#     |
+#     v
+# chat_service.py
+#     |
+#     v
+# LangGraph graph
+#     |
+#     +--> model node --> Gemini
+#     |       |
+#     |       +--> text response
+#     |       |
+#     |       +--> tool request
+#     |
+#     +--> tools node --> propose_add_fx()
+#     |
+#     v
+# SSE events
